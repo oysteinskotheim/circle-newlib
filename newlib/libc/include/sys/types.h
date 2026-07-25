@@ -110,7 +110,8 @@ typedef	_CLOCK_T_	clock_t;
 #endif
 
 #if !defined(__time_t_defined) && !defined(_TIME_T_DECLARED)
-typedef	_TIME_T_	time_t;
+//typedef	_TIME_T_	time_t;
+typedef	signed long time_t;
 #define	__time_t_defined
 #define	_TIME_T_DECLARED
 #endif

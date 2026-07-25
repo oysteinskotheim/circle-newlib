@@ -1,1147 +1,1014 @@
 #include "config.h"
-
-#include "wrap_fatfs.h"
-#include "circle_macros.h"
 #include <_ansi.h>
 #include <_syslist.h>
-#include <sys/types.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <sys/dirent.h>
 #include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <errno.h>
-#include <string.h>
-#include <stdlib.h>
-#include <circle/input/console.h>
-#include <circle/sched/scheduler.h>
-#include <circle/usb/usbhcidevice.h>
-#include <circle/string.h>
-#include <circle/net/socket.h>
+#include <sys/types.h>
+#undef errno
+extern int errno;
+#include "warning.h"
+
+// Pi0 build fails unless we define these. But why??
+#ifndef S_IREAD
+#define S_IREAD         0000400
+#endif
+#ifndef S_IWRITE
+#define S_IWRITE        0000200
+#endif
+// End Pi0 hack
+
 #include "circle_glue.h"
-#include "cglueio.h"
-#include "filetable.h"
 #include <assert.h>
-#include <stdarg.h>
 
-namespace _CircleStdlib
+#include <malloc.h>
+#include <sys/unistd.h>
+#include <circle/serial.h>
+
+#include <ff.h>
+
+// For debugging use #define DGB to enable
+#ifdef DBG
+extern "C" {
+int printk (const char *fmt, ...);
+}
+#endif
+
+
+// This is a replacement io.cpp specifically for BMC64.
+// This implementation will sometimes load the entire file
+// into memory to provide faster seek operations, improving
+// performance on slow SD cards.  Since any file the emulator
+// attempts to load is relatively small (<200k), this works out
+// just fine for our needs. Obviously, this would not be a
+// viable solution for most other circumstances.  It also
+// works around an issue with circle/fatfs integration that
+// was causing memory corruption.
+//
+// When a file is opened for READ ONLY, fatfs is used to open
+// the file.  As long as the client never seeks, the file will
+// not be loaded into ram and the disk still backs the data.  As
+// soon as seek is called, the file will be loaded into ram and
+// from then on, ram backs the data.  NOTE the fatfs file remains
+// open even after the file is loaded into ram in this case. If
+// the client never calls seek, the data will be read from fatfs.
+//
+// When a file is opened for WRITE ONLY, fatfs is used to create
+// the file. However, all write operations write to ram and only
+// when the file is finally closed will the data be dumped to
+// the fat fs filesystem.  The fatfs file remains open during
+// the entire time between open/close.  Seek is technically
+// supported in this case but attempting to seek past the
+// current file size is not.  Call to fstat on a file in WRTE_ONLY
+// mode will not work as expected.
+//
+// When a file is opened for READ_WRITE, fat fs is used to
+// immediately load the contents of the existing file into ram.
+// The input fat fs file is immediatly closed in this case.
+// Writes & seeks use the ram copy. Only when the file is closed
+// will the fatfs system be used to create a new file from the ram.
+// Again, seeking past the file's current length is not supported.
+
+#define MAX_OPEN_FILES 128
+#define MAX_OPEN_DIRS 10
+#define READ_BUF_SIZE 1024
+
+static const char *pattern = "*";
+
+static char currentDir[256];
+
+/**
+ * @fn int strend(const char *s, const char *t)
+ * @brief Searches the end of string s for string t
+ * @param s the string to be searched
+ * @param t the substring to locate at the end of string s
+ * @return one if the string t occurs at the end of the string s, and zero otherwise
+ */
+int strend(const char *s, const char *t)
 {
-    class CGlueConsole : public CGlueIO
+    size_t ls = strlen(s); // find length of s
+    size_t lt = strlen(t); // find length of t
+    if (ls >= lt)  // check if t can fit in s
     {
-    public:
-        enum TConsoleMode
-        {
-            ConsoleModeRead, ConsoleModeWrite
-        };
-
-        CGlueConsole (CConsole &rConsole, TConsoleMode mode)
-            :
-            mConsole (rConsole), mMode (mode)
-        {
-        }
-
-        int
-        Read (void *pBuffer, int nCount)
-        {
-            int nResult = -1;
-
-            if (mMode == ConsoleModeRead)
-            {
-                CScheduler * const scheduler =
-                    CScheduler::IsActive () ? CScheduler::Get () : nullptr;
-                CUSBController * const usbhost =
-                    CUSBHCIDevice::IsActive () ?
-                        CUSBHCIDevice::Get () : nullptr;
-
-                while ((nResult = mConsole.Read (pBuffer,
-                                                 static_cast<size_t> (nCount)))
-                    == 0)
-                {
-                    if (scheduler)
-                    {
-                        scheduler->Yield ();
-                    }
-
-                    if (usbhost && usbhost->UpdatePlugAndPlay ())
-                    {
-                        mConsole.UpdatePlugAndPlay ();
-                    }
-                }
-            }
-
-            if (nResult < 0)
-            {
-                errno = EIO;
-
-                // Could be negative but different from -1.
-                nResult = -1;
-            }
-
-            return nResult;
-        }
-
-        int
-        Write (const void *pBuffer, int nCount)
-        {
-            int nResult =
-                mMode == ConsoleModeWrite ?
-                    mConsole.Write (pBuffer, static_cast<size_t> (nCount)) : -1;
-
-            if (nResult < 0)
-            {
-                errno = EIO;
-
-                // Could be negative but different from -1.
-                nResult = -1;
-            }
-
-            return nResult;
-        }
-
-        int
-        LSeek(int ptr, int dir)
-        {
-            errno = ESPIPE;
-            return -1;
-        }
-
-        int
-        Close (void)
-        {
-            // TODO: Cannot close console file handle currently.
-            errno = EBADF;
-            return -1;
-        }
-
-        int
-        FStat (struct stat *buf)
-        {
-            assert(buf);
-            memset(buf, 0, sizeof(*buf));
-
-            // Just some arbitrary but fixed values.
-            buf->st_dev = _CircleStdlib::CGlueIO::DeviceIdConsole;
-            buf->st_ino = 2000;
-            buf->st_nlink = 1;
-
-            // The important flag is S_IFCHR. This is needed by newlib
-            // internally to recognize that this is a TTY.
-            buf->st_mode = S_IRUSR | S_IWUSR | S_IFCHR;
-
-            return 0;
-        }
-
-        int
-        IsATty (void)
-        {
-            return 1;
-        }
-
-        TStatus GetSelectStatus (void) const
-        {
-            // TODO is that true for the console?
-            // Reading and writung never blocks.
-            return { true, true, true, true };
-        }
-
-    private:
-        CConsole &mConsole;
-        TConsoleMode const mMode;
-    };
-
-    /**
-     * FatFs: http://www.elm-chan.org/fsw/ff/00index_e.html
-     */
-    struct CGlueIoFatFs : public CGlueIO
-    {
-        CGlueIoFatFs ()
-            : mFilename (nullptr)
-        {
-            memset (&mFile, 0, sizeof(mFile));
-        }
-
-        ~CGlueIoFatFs ()
-        {
-            free (mFilename);
-        }
-
-        bool
-        Open (char *file, int flags, int /* mode */)
-        {
-            // Remember file name for simulation of fstat ()
-            mFilename = (char *) malloc (strlen (file) + 1);
-            if (!mFilename)
-            {
-                errno = ENOMEM;
-                return false;
-            }
-            strcpy(mFilename, file);
-
-            int fatfs_flags;
-
-            /*
-             * The OpenGroup documentation of the flags for open() says:
-             *
-             * "Applications shall specify exactly one of the first
-             * three values (file access modes) below in the value of oflag:
-             *
-             * O_RDONLY Open for reading only.
-             * O_WRONLY Open for writing only.
-             * O_RDWR Open for reading and writing."
-             *
-             * So combinations of those flags need not to be dealt with.
-             */
-            if (flags & O_RDWR)
-            {
-                fatfs_flags = FA_READ | FA_WRITE;
-            }
-            else if (flags & O_WRONLY)
-            {
-                fatfs_flags = FA_WRITE;
-            }
-            else
-            {
-                fatfs_flags = FA_READ;
-            }
-
-            if (flags & O_TRUNC)
-            {
-                /*
-                 * OpenGroup documentation:
-                 * "The result of using O_TRUNC with O_RDONLY is undefined."
-                 */
-                fatfs_flags |= FA_CREATE_ALWAYS;
-            }
-
-            if (flags & O_APPEND)
-            {
-                fatfs_flags |= FA_OPEN_APPEND;
-            }
-
-            if (flags & O_CREAT)
-            {
-                if (flags & O_EXCL)
-                {
-                    /*
-                     * OpenGroup documentation:
-                     * "O_EXCL If O_CREAT and O_EXCL are set, open() shall fail if the file exists.
-                     * "If O_EXCL is set and O_CREAT is not set, the result is undefined.".
-                     */
-                    fatfs_flags |= FA_CREATE_NEW;
-                }
-                else
-                {
-                    fatfs_flags |= FA_OPEN_ALWAYS;
-                }
-            }
-
-            // TODO mode?
-            auto const fresult = f_open (&mFile, file, fatfs_flags);
-
-            bool result;
-            if (fresult == FR_OK)
-            {
-                result = true;
-            }
-            else
-            {
-                result = false;
-
-                switch (fresult)
-                {
-                    case FR_EXIST:
-                        errno = EEXIST;
-                        break;
-
-                    case FR_NO_FILE:
-                    case FR_INVALID_NAME:
-                        errno = ENOENT;
-                        break;
-
-                    case FR_NO_PATH:
-                    case FR_INVALID_DRIVE:
-                        errno = ENOTDIR;
-                        break;
-
-                    case FR_NOT_ENOUGH_CORE:
-                        errno = ENOMEM;
-                        break;
-
-                    case FR_TOO_MANY_OPEN_FILES:
-                        errno = ENFILE;
-                        break;
-
-                    case FR_DENIED:
-                    case FR_DISK_ERR:
-                    case FR_INT_ERR:
-                    case FR_NOT_READY:
-                    case FR_INVALID_OBJECT:
-                    case FR_WRITE_PROTECTED:
-                    case FR_NOT_ENABLED:
-                    case FR_NO_FILESYSTEM:
-                    case FR_TIMEOUT:
-                    case FR_LOCKED:
-                    default:
-                        errno = EACCES;
-                        break;
-                }
-            }
-
-            return result;
-        }
-
-        int
-        Read (void *pBuffer, int nCount)
-        {
-            UINT bytes_read = 0;
-            auto const fresult = f_read (&mFile, pBuffer,
-                                         static_cast<UINT> (nCount),
-                                         &bytes_read);
-
-            int result;
-            if (fresult == FR_OK)
-            {
-                result = static_cast<int> (bytes_read);
-            }
-            else
-            {
-                result = -1;
-
-                switch (fresult)
-                {
-                    case FR_INVALID_OBJECT:
-                    case FR_DENIED:
-                        errno = EBADF;
-                        break;
-
-                    case FR_DISK_ERR:
-                    case FR_INT_ERR:
-                    case FR_TIMEOUT:
-                    default:
-                        errno = EIO;
-                        break;
-                }
-            }
-
-            return result;
-        }
-
-        int
-        Write (const void *pBuffer, int nCount)
-        {
-            UINT bytesWritten = 0;
-            auto const fresult = f_write (&mFile, pBuffer,
-                                          static_cast<UINT> (nCount),
-                                          &bytesWritten);
-
-            int result;
-            if (fresult == FR_OK)
-            {
-                result = static_cast<int> (bytesWritten);
-            }
-            else
-            {
-                result = -1;
-
-                switch (fresult)
-                {
-                    case FR_INVALID_OBJECT:
-                        errno = EBADF;
-                        break;
-
-                    case FR_DISK_ERR:
-                    case FR_INT_ERR:
-                    case FR_DENIED:
-                    case FR_TIMEOUT:
-                    default:
-                        errno = EIO;
-                        break;
-                }
-            }
-
-            return result;
-        }
-
-        int
-        LSeek(int ptr, int dir)
-        {
-            /*
-             * If whence is SEEK_SET, the file offset shall be set to
-             * offset bytes.
-             *
-             * If whence is SEEK_CUR, the file offset shall be set to
-             * its current location plus offset.
-             *
-             * If whence is SEEK_END, the file offset shall be set to
-             * the size of the file plus offset.
-             */
-            int new_pos;
-            switch (dir)
-            {
-                case SEEK_SET:
-                    new_pos = ptr;
-                    break;
-
-                case SEEK_CUR:
-                    new_pos = static_cast<int>(f_tell(&mFile)) + ptr;
-                    break;
-
-                case SEEK_END:
-                    new_pos = static_cast<int>(f_size(&mFile)) + ptr;
-                    break;
-
-                default:
-                    new_pos = -1;
-                    break;
-            }
-
-            int result;
-            if (new_pos >= 0)
-            {
-                int const fresult = f_lseek(&mFile, static_cast<FSIZE_t>(new_pos));
-
-                switch (fresult)
-                {
-                    case FR_OK:
-                        result = new_pos;
-                        break;
-
-                    case FR_DISK_ERR:
-                    case FR_INT_ERR:
-                    case FR_INVALID_OBJECT:
-                    case FR_TIMEOUT:
-                    default:
-                        result = -1;
-                        errno = EBADF;
-                        break;
-                }
-            }
-            else
-            {
-                errno = EINVAL;
-                result = -1;
-            }
-
-            return result;
-        }
-
-        int
-        Close (void)
-        {
-            auto const close_result = f_close (&mFile);
-
-            int result;
-            switch (close_result)
-            {
-                case FR_OK:
-                    result = 0;
-                    break;
-
-                case FR_INVALID_OBJECT:
-                case FR_INT_ERR:
-                    errno = EBADF;
-                    result = -1;
-                    break;
-
-                default:
-                    errno = EIO;
-                    result = -1;
-                    break;
-            }
-
-            if (mFilename)
-            {
-                free (mFilename);
-                mFilename = nullptr;
-            }
-
-            return result;
-        }
-
-        virtual int
-        FTruncate (off_t length)
-        {
-            if (length < 0)
-            {
-                errno = EINVAL;
-                return -1;
-            }
-
-            FSIZE_t const cur_pos = f_tell(&mFile);
-
-            if (f_lseek(&mFile, (FSIZE_t) length) != F_OK)
-            {
-                errno = EIO;
-                return -1;
-            }
-
-            FRESULT const fresult = f_truncate(&mFile);
-            int result;
-            if (fresult == F_OK)
-            {
-                result = 0;
-            }
-            else
-            {
-                result = -1;
-
-                // Best effort to map error codes:
-                switch (fresult)
-                {
-                case FR_DENIED:
-                    errno = EINVAL;
-                    break;
-
-                default:
-                    errno = EIO;
-                    break;
-                }
-            }
-
-            // Best effort to restore seek position even if error occurred.
-            f_lseek(&mFile, cur_pos);
-
-            return result;
-        }
-
-        int
-        FSync (void)
-        {
-            int const result = f_sync (&mFile) == FR_OK ? 0 : -1;
-
-            if (result != 0)
-            {
-                errno = EIO;
-            }
-
-            return result;
-        }
-
-        int
-        FStat (struct stat *buf)
-        {
-            // We need to force an fsync() because the fstat is simulated
-            // via a stat() call using the saved filename.
-            if (FSync () == -1)
-            {
-                return -1;
-            }
-
-            assert (mFilename);
-            return stat (mFilename, buf);
-        }
-
-        int
-        IsATty (void)
-        {
-            errno = ENOTTY;
-            return 0;
-        }
-
-        TStatus GetSelectStatus (void) const
-        {
-            return { true, true, true, true };
-        }
-
-        FIL mFile;
-        char *mFilename;
-    };
-
-    void
-    CGlueInitConsole (CConsole &rConsole)
-    {
-        _CircleStdlib::CircleFile * const stdin = _CircleStdlib::FileTable::GetFile(0);
-        _CircleStdlib::CircleFile * const stdout = _CircleStdlib::FileTable::GetFile(1);
-        _CircleStdlib::CircleFile * const stderr = _CircleStdlib::FileTable::GetFile(2);
-
-        // Must only be called once and not be called after a file has already been opened
-        assert(!stdin->IsOpen());
-        assert(!stdout->IsOpen());
-        assert(!stderr->IsOpen());
-
-        stdin->AssignGlueIO(*new CGlueConsole (rConsole,
-                                           CGlueConsole::ConsoleModeRead));
-        stdout->AssignGlueIO(*new CGlueConsole (rConsole,
-                                            CGlueConsole::ConsoleModeWrite));
-        stderr->AssignGlueIO(*new CGlueConsole (rConsole,
-                                            CGlueConsole::ConsoleModeWrite));
+        // point s to where t should start and compare the strings from there
+        return (0 == memcmp(t, s + (ls - lt), lt));
     }
+    return 0; // t was longer than s
 }
 
-void
-CGlueStdioInit (CConsole &rConsole)
-{
-     _CircleStdlib::CGlueInitConsole (rConsole);
+static void reverse(char *x, int begin, int end) {
+  char c;
+
+  if (begin >= end)
+    return;
+
+  c = *(x + begin);
+  *(x + begin) = *(x + end);
+  *(x + end) = c;
+
+  reverse(x, ++begin, --end);
 }
 
-extern "C" int
-_open (char *file, int flags, int mode)
-{
-    _CircleStdlib::FileTable::FileTableLock fileTabLock;
+static void itoa2(int i, char *dst) {
+  int q = 0;
+  int j;
+  do {
+    j = i % 10;
+    dst[q] = '0' + j;
+    q++;
+    i = i / 10;
+  } while (i > 0);
+  dst[q] = '\0';
 
-    _CircleStdlib::CircleFile *circleFile;
-    int slot = _CircleStdlib::FileTable::FindFreeFileSlot (circleFile);
-
-    if (slot != -1)
-    {
-        assert(circleFile != nullptr);
-
-        auto const newFatFs = new _CircleStdlib::CGlueIoFatFs ();
-
-        if (newFatFs->Open (file, flags, mode))
-        {
-            circleFile->AssignGlueIO(*newFatFs);
-        }
-        else
-        {
-            delete newFatFs;
-            slot = -1;
-        }
-    }
-    else
-    {
-        errno = ENFILE;
-    }
-
-    return slot;
+  reverse(dst, 0, strlen(dst) - 1);
 }
 
-extern "C" int
-_close (int fildes)
-{
-    _CircleStdlib::FileTable::FileTableLock fileTabLock;
+CSerialDevice *g_serial;
 
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-    if (!file)
-    {
-        errno = EBADF;
+static void logm(const char *msg) {
+   if (g_serial) {
+      g_serial->Write(msg, strlen(msg));
+   }
+}
+
+static void logi(int i) {
+   char nn[16];
+   itoa2(i,nn);
+   if (g_serial) {
+      g_serial->Write(nn, strlen(nn));
+   }
+}
+
+struct CirclePath {
+   CirclePath(const char* p) {
+      path[0] = '\0';
+      slurpable = 1;
+
+#ifdef DBG
+      printk("CirclePath %s\n",p);
+#endif
+      if (p == nullptr) {
+         return;
+      }
+
+      int len = strlen(p);
+      if (len == 0) {
+         return;
+      }
+
+      // Don't slurp .DHD files
+      if (len > 4) {
+         if (p[len-4] == '.' && p[len-3] == 'd' && p[len-2] == 'h' && p[len-1] == 'd')
+            slurpable = 0;
+         else if (p[len-4] == '.' && p[len-3] == 'D' && p[len-2] == 'H' && p[len-1] == 'D')
+            slurpable = 0;
+         else {
+            for (int i=len-1;i>=1;i--) {
+               if (p[i] == '.') {
+                   if (i+1 < len && (p[i+1] == 's' || p[i+1] == 'S')) {
+                      int nums=1;
+                      for (int j=i+2;j<len;j++) {
+                         if (p[j] <'0' || p[j] >'9') {
+                            nums = 0; break;
+                         }
+                      }
+                      if (nums) { slurpable = 0; }
+                   }
+                   break;
+               }
+            }
+         }
+      }
+#ifdef DBG
+      printk("%s slurpable %d\n",p,slurpable);
+#endif
+
+      if (p[0] == '/') {
+         // Absolute
+         strcpy (path, p);
+         return;
+      } 
+
+      // Relative
+      strcpy (path, currentDir);
+      if (len == 1 && p[0] == '.') {
+         // Treat as current dir
+         return;
+      }
+
+      // Handle ./ at start but we don't in the middle.
+      if (len >= 2 && p[0] == '.' && p[1] == '/') {
+         strcat (path, p+2);
+      } else {
+         strcpy (path, p);
+      }
+
+      // Fat fs doesn't like trailing slashes for dirs
+      if (strlen(path) > 1 && path[strlen(p)-1] == '/') {
+         path[strlen(p)-1] = '\0';
+      }
+   }
+
+   char path[256];
+   int slurpable;
+};
+
+struct CircleFile {
+  FIL file;
+  int in_use;
+  char fname[256];
+
+  char readBuf[READ_BUF_SIZE]; // tmp read buffer
+  char *contents; // bytes for file in memory
+  int allocated; // total bytes allocated for in memory file
+  unsigned int size; // total size of file in memory file
+  unsigned int need_size_for_seek; // do we need real size for fatfs seek?
+  unsigned position; // current in memory write position
+  int mode; // remembers mode this file was opened under
+  int written_to; // at least one write was performed on this file
+  int fopen_called; // f_open was called and thus f_close needs to be called
+  int slurpable; // inherited from CirclePath
+};
+
+struct CircleDir {
+  CircleDir() {
+    mEntry.d_ino = 0;
+    mEntry.d_name[0] = 0;
+    dir.pat = pattern;
+    in_use = 0;
+  }
+
+  DIR dir;
+  int in_use;
+  struct dirent mEntry;
+};
+
+CircleFile fileTab[MAX_OPEN_FILES];
+CircleDir dirTab[MAX_OPEN_DIRS];
+
+static const char* const VolumeStr[FF_VOLUMES] = {FF_VOLUME_STRS};
+PARTITION VolToPart[FF_VOLUMES];
+
+void CGlueStdioInit(CSerialDevice *serial) {
+  g_serial = serial;
+
+  // Initialize stdio, stderr and stdin
+  fileTab[0].in_use = 1;
+  fileTab[1].in_use = 1;
+  fileTab[2].in_use = 1;
+
+  // By default, use the first partition of each physical drive.
+  for (int pd = 0; pd < FF_VOLUMES; pd++) {
+    VolToPart[pd].pd = pd;
+    VolToPart[pd].pt = 0;
+  }
+
+  strcpy (currentDir, "/");
+}
+
+static int g_bootStatNum = 0;
+static int *g_bootStatWhat;
+static const char **g_bootStatFile;
+static int *g_bootStatSize;
+
+// Set global vars pointing to bootstat info
+void CGlueStdioInitBootStat (int num,
+        int *bootStatWhat,
+        const char **bootStatFile,
+        int *bootStatSize) {
+   g_bootStatNum = num;
+   g_bootStatWhat = bootStatWhat;
+   g_bootStatFile = bootStatFile;
+   g_bootStatSize = bootStatSize;
+}
+
+void CGlueStdioSetPartitionForVolume (const char* volume, int part, unsigned int ss) {
+  for (int pd = 0; pd < FF_VOLUMES; pd++) {
+     if (strcmp(volume, VolumeStr[pd]) == 0) {
+        VolToPart[pd].pt = part;
+	// Start sector only forced if part == 5
+        VolToPart[pd].ss = ss;
+        return;
+     }
+  }
+}
+
+static int FindFreeFileSlot(void) {
+  int slotNr = -1;
+
+  for (const CircleFile &slot : fileTab) {
+    if (slot.in_use == 0) {
+      slotNr = &slot - fileTab;
+      break;
+    }
+  }
+
+  return slotNr;
+}
+
+static char *strdup2(const char *s) {
+  char *d = (char *)malloc(strlen(s) + 1);
+  if (d == nullptr)
+    return nullptr;
+  strcpy(d, s);
+  return d;
+}
+
+
+static int FindFreeDirSlot(void) {
+  int slotNr = -1;
+
+  for (const CircleDir &slot : dirTab) {
+    if (!slot.in_use) {
+      slotNr = &slot - dirTab;
+      break;
+    }
+  }
+
+  return slotNr;
+}
+
+static CircleDir *FindCircleDirFromDIR(DIR *dir) {
+  for (CircleDir &slot : dirTab) {
+    if (slot.in_use && dir == &slot.dir) {
+      return &slot;
+    }
+  }
+  return nullptr;
+}
+
+// Returns non zero value on any failure. Any memory will be
+// freed on error and file.contents nulled.
+static int slurp_file(CircleFile &file) {
+  if (file.contents == nullptr) {
+#ifdef DBG
+    printk("Slurping %s\n",file.fname);
+#endif
+    // Read the entire contents of the file into memory.
+    file.size = 0;
+    unsigned total = 0;
+    if (f_lseek(&file.file, 0) != FR_OK) {
+       return -1;
+    }
+    while (true) {
+      unsigned int num_read;
+      if (f_read(&file.file, file.readBuf, READ_BUF_SIZE, &num_read) != FR_OK) {
+        if (file.contents) {
+           free(file.contents);
+           file.contents = nullptr;
+        }  
         return -1;
-    }
+      }
 
-    if (!file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
+      if (num_read == 0) {
+        break;
+      }
+      
+      if (file.contents == nullptr) {
+        file.allocated = READ_BUF_SIZE;
+        file.contents = (char *)malloc(file.allocated);
+      } else if (file.allocated < total + num_read) {
+        file.allocated *= 2;
+        file.contents = (char *)realloc(file.contents, file.allocated);
+      }
 
-    _CircleStdlib::CGlueIO * const glueIO = file->GetGlueIO();
-    assert (glueIO);
-    assert (glueIO->GetRefCount () > 0);
-    glueIO->DecrementRefCount ();
+      memcpy(file.contents + total, file.readBuf, num_read);
+      total += num_read;
+      file.size = total;
+#ifdef DBG
+      printk("Slurped %s %d bytes\n",file.fname, file.size);
+#endif
+    }
+  }
+  return 0;
+}
+
+extern "C" int _open(char *file, int flags, int mode) {
+  int const masked_flags = flags & 7;
+  if (masked_flags != O_RDONLY && masked_flags != O_WRONLY &&
+      masked_flags != O_RDWR) {
+    errno = ENOSYS;
+    return -1;
+  }
+
+  // Handle fast fail here
+  for (int i=0;i<g_bootStatNum;i++) {
+     if (g_bootStatWhat[i] == BOOTSTAT_WHAT_FAIL) {
+        if (strend(file, g_bootStatFile[i])) {
+          errno = EACCES;
+          return -1;
+        }
+     }
+  }
+  int slot = FindFreeFileSlot();
+
+  if (slot != -1) {
+    CirclePath circlePath(file);
+    CircleFile &newFile = fileTab[slot];
 
     int result;
-    if (glueIO->GetRefCount () == 0)
-    {
-        result = glueIO->Close ();
-        file->CloseGlueIO ();
-    }
-    else
-    {
-        result = 0;
+    if (masked_flags == O_RDONLY) {
+#ifdef DBG
+      printk("Open %s RDONLY\n", file);
+#endif
+      result = f_open(&newFile.file, circlePath.path, FA_READ);
+    } else if (masked_flags == O_WRONLY) {
+#ifdef DBG
+      printk("Open %s WRONLY\n", file);
+#endif
+      result = f_open(&newFile.file, circlePath.path, 
+         FA_WRITE | FA_CREATE_ALWAYS);
+    } else {
+#ifdef DBG
+      printk("Open %s RDWRITE\n", file);
+#endif
+      assert(masked_flags == O_RDWR);
+      if (circlePath.slurpable) {
+          // Note: We open read only because this will be slurped and changed
+          // in memory below.
+#ifdef DBG
+          printk("Will slurp so open RONLY %s\n", file);
+#endif
+          result = f_open(&newFile.file, circlePath.path, FA_READ);
+      } else {
+#ifdef DBG
+          printk("Will not Slurping %s\n", file);
+#endif
+          result = f_open(&newFile.file, circlePath.path, FA_READ | FA_WRITE);
+      }
     }
 
-    if (CScheduler::IsActive ())
-    {
-        CScheduler::Get ()->Yield ();
+    if (result != FR_OK) {
+      errno = EACCES;
+      return -1;
     }
 
-    return result;
+    newFile.fopen_called = 1;
+    newFile.contents = nullptr;
+    newFile.position = 0;
+    newFile.size = 0;
+    newFile.need_size_for_seek = 1;
+    newFile.allocated = 0;
+    newFile.mode = masked_flags;
+    newFile.written_to = 0;
+    newFile.slurpable = circlePath.slurpable;
+    strcpy(newFile.fname, circlePath.path);
+
+    // When file is opened O_RDWR, slurp it into memory.
+    if (newFile.slurpable && masked_flags == O_RDWR) {
+       if (slurp_file(newFile)) {
+          errno = ENFILE;
+          return -1;
+       }
+       if (f_close(&newFile.file) != FR_OK) {
+          errno = ENFILE;
+          return -1;
+       }
+    }
+
+    newFile.in_use = 1;
+  } else {
+    errno = ENFILE;
+  }
+
+  return slot;
 }
 
-extern "C" int
-_read (int fildes, char *ptr, int len)
-{
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-    if (!file)
-    {
-        errno = EBADF;
-        return -1;
-    }
+extern "C" int _close(int fildes) {
+  if (fildes < 0 || static_cast<unsigned int>(fildes) >= MAX_OPEN_FILES) {
+    errno = EBADF;
+#ifdef DBG
+    printk("Close EBADF1\n");
+#endif
+    return -1;
+  }
 
-    if (!file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
+  CircleFile &file = fileTab[fildes];
+#ifdef DBG
+  printk("Close %s\n", file.fname);
+#endif
+  if (!file.in_use) {
+    errno = EBADF;
+#ifdef DBG
+    printk("Close EBADF2%s\n", file.fname);
+#endif
+    return -1;
+  }
 
-    return file->GetGlueIO()->Read (ptr, len);
-}
-
-extern "C" int
-_write (int fildes, char *ptr, int len)
-{
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-    if (!file)    {
-        errno = EBADF;
-        return -1;
-    }
-
-    if (!file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    return file->GetGlueIO ()->Write (ptr, len);
-}
-
-extern "C" int
-_lseek(int fildes, int ptr, int dir)
-{
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!file || !file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    return file->GetGlueIO()->LSeek (ptr, dir);
-}
-
-extern "C" int
-_fstat (int fildes, struct stat *st)
-{
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!file || !file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    return file->GetGlueIO()->FStat (st);
-}
-
-extern "C" int
-ftruncate (int fildes, off_t length)
-{
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!file || !file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    return file->GetGlueIO()->FTruncate (length);
-}
-
-extern "C" int
-truncate (char const *path, off_t length)
-{
-    if (length < 0)
-    {
-        errno = EINVAL;
-        return -1;
-    }
-
-    // Use stat() to verify the file exists and is a regular file
-    struct stat st;
-    if (stat (path, &st) != 0)
-    {
-        return -1;  // errno set by stat()
-    }
-
-    if (S_ISDIR (st.st_mode))
-    {
-        errno = EISDIR;
-        return -1;
-    }
-
-    FIL file;
-    memset (&file, 0, sizeof (file));
-    FRESULT const open_result = f_open (&file, path, FA_READ | FA_WRITE);
-    if (open_result != FR_OK)
-    {
-        switch (open_result)
-        {
-            case FR_NO_FILE:
-            case FR_INVALID_NAME:
-                errno = ENOENT;
-                break;
-
-            case FR_NO_PATH:
-            case FR_INVALID_DRIVE:
-                errno = ENOTDIR;
-                break;
-
-            case FR_DENIED:
-            case FR_WRITE_PROTECTED:
-                errno = EACCES;
-                break;
-
-            default:
-                errno = EIO;
-                break;
+  // Slurped?
+  if (file.contents) {
+     // Only open if something was actually written to memory
+     if (file.mode == O_RDWR && file.written_to) {
+#ifdef DBG
+        printk("Need to open %s because we're gonna flush and close\n", file.fname);
+#endif
+        // Assert FIL is not used
+        file.fopen_called = 1;
+        if (f_open(&file.file, file.fname,
+                      FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+           // We won't be able to flush in memory changes back to disk.
         }
-        return -1;
-    }
+     }
 
-    int result = 0;
-    FSIZE_t const current_size = f_size (&file);
-
-    if (static_cast<FSIZE_t> (length) < current_size)
-    {
-        // Shorten: seek to desired length, then truncate
-        if (f_lseek (&file, static_cast<FSIZE_t> (length)) != FR_OK)
-        {
-            errno = EIO;
-            result = -1;
+     // Always flush to disk for WRONLY but only if written to for RDRW
+     if ((file.mode == O_RDWR && file.written_to) || file.mode == O_WRONLY) {
+#ifdef DBG
+        printk("Write back to fs on close %s\n", file.fname);
+#endif
+        // Dump contents of memory buffer to actual file.
+        unsigned int num_written;
+        if (f_write(&file.file, file.contents,
+                      file.size, &num_written) != FR_OK) {
+           // Can't write new file or modified file contents back to disk.
+#ifdef DBG
+            printk("trouble writing\n");
+#endif
         }
-        else
-        {
-            FRESULT const fresult = f_truncate (&file);
-            if (fresult != FR_OK)
-            {
-                switch (fresult)
-                {
-                    case FR_DENIED:
-                        errno = EACCES;
-                        break;
+     }
+  }
 
-                    default:
-                        errno = EIO;
-                        break;
-                }
-                result = -1;
-            }
+  int need_close = file.fopen_called;
+
+  file.allocated = 0;
+  file.size = 0;
+  file.need_size_for_seek = 1;
+  file.mode = 0;
+  file.in_use = 0;
+  file.written_to = 0;
+  file.fopen_called = 0;
+  file.fname[0] = '\0';
+  file.slurpable = 0;
+
+  if (file.contents) {
+    free(file.contents);
+    file.contents = nullptr;
+  } 
+  
+  // If we opened for RDWR but never wrote, nothing do to.
+  if (need_close && f_close(&file.file) != FR_OK) {
+    errno = EIO;
+#ifdef DBG
+    printk("Close EIO %s\n", file.fname);
+#endif
+    return -1;
+  }
+
+#ifdef DBG
+  printk("Close OK\n");
+#endif
+  return 0;
+}
+
+extern "C" int _read(int fildes, char *ptr, int len) {
+  if (fildes < 0 || static_cast<unsigned int>(fildes) >= MAX_OPEN_FILES) {
+    errno = EBADF;
+    return -1;
+  }
+
+  CircleFile &file = fileTab[fildes];
+  if (!file.in_use) {
+    errno = EBADF;
+    return -1;
+  }
+
+  unsigned int num_read;
+  if (file.contents == nullptr) {
+#ifdef DBG
+     printk("Fatfs backed read of %d bytes for %s\n",len, file.fname);
+#endif
+     // Assert file.FIL has been opened
+     // else EBADF -1
+
+     // Read data from the file
+     if (f_read(&file.file, ptr, len, &num_read) != FR_OK) {
+       errno = EIO;
+       return -1;
+     }
+
+     file.position += num_read;
+     return static_cast<int>(num_read);
+  } else {
+#ifdef DBG
+     printk("Mem backed read of %d bytes for %s\n",len, file.fname);
+#endif
+     // Read data from our internal buffer
+     unsigned int max = len;
+     unsigned int remain = file.size - file.position;
+
+     if (max > remain) {
+        max = remain;
+     }
+
+     if (max > 0) {
+        memcpy(ptr, file.contents + file.position, max);
+        file.position += max;
+     }
+     return static_cast<int>(max);
+  }
+}
+
+extern "C" int _write(int fildes, char *ptr, int len) {
+  if (fildes < 0 || static_cast<unsigned int>(fildes) >= MAX_OPEN_FILES) {
+    errno = EBADF;
+    return -1;
+  }
+
+  if (fildes == 1 || fildes == 2) {
+    if (g_serial) {
+       return g_serial->Write(ptr, len);
+    } 
+    return len;
+  }
+
+  CircleFile &file = fileTab[fildes];
+  if (!file.in_use) {
+    errno = EBADF;
+    return -1;
+  }
+
+  if (file.slurpable) {
+     // Mark this dirty so it will be flushed from memory to disk on close
+     file.written_to = 1;
+
+     // Nothing allocated yet? Allocate now.
+     if (file.contents == nullptr) {
+        file.allocated = READ_BUF_SIZE;
+        file.contents = (char *) malloc(file.allocated);
+     }
+
+     // Make sure we always have enough room allocated for the
+     // next write.
+     while (file.position + len >= file.allocated) {
+        file.allocated *= 2;
+        file.contents = (char *)realloc(file.contents, file.allocated);
+     }
+
+     // Do the write.
+     memcpy(file.contents + file.position, ptr, len);
+     file.position += len;
+     if (file.position > file.size) {
+        file.size = file.position;
+     }
+#ifdef DBG
+     printk("Mem backed write for %s %d bytes\n",file.fname,len);
+#endif
+  } else {
+#ifdef DBG
+     printk("fsfat backed write for %s %d bytes\n",file.fname,len);
+#endif
+     unsigned int num_written;
+     if (f_write(&file.file, ptr, len, &num_written) != FR_OK) {
+        // TODO: Can check if we actually wrote intended bytes
+     }
+     file.position += len;
+     if (file.position > file.size) {
+        file.size = file.position;
+     }
+  }
+
+  return len;
+}
+
+extern "C" DIR *opendir(const char *name) {
+  CirclePath circlePath(name); 
+  
+  int const slotNum = FindFreeDirSlot();
+  if (slotNum == -1) {
+    errno = ENFILE;
+    return 0;
+  }
+
+  CircleDir &slot = dirTab[slotNum];
+  if (f_opendir(&slot.dir, circlePath.path) != FR_OK) {
+    errno = ENFILE;
+    return 0;
+  }
+
+  slot.in_use = 1;
+  return &slot.dir;
+}
+
+static struct dirent *do_readdir(CircleDir *dir, struct dirent *de) {
+
+  assert(dir->in_use);
+
+  FILINFO fno;
+  struct dirent *result = nullptr;
+
+  FRESULT res = f_findnext(&dir->dir, &fno);
+  if (res == FR_OK && fno.fname[0] != 0) {
+    strcpy(de->d_name, fno.fname);
+    de->d_ino = 0;
+    de->d_type = 0;
+    if (fno.fattrib & AM_DIR) {
+      de->d_type |= DT_DIR;
+    } else {
+      de->d_type |= DT_REG;
+    }
+    result = de;
+  }
+
+  return result;
+}
+
+extern "C" struct dirent *readdir(DIR *dir) {
+  struct dirent *result;
+
+  CircleDir *c_dir = FindCircleDirFromDIR(dir);
+  if (c_dir == nullptr) {
+    errno = EBADF;
+    return nullptr;
+  }
+
+  return do_readdir(c_dir, &c_dir->mEntry);
+}
+
+extern "C" int readdir_r(DIR *__restrict dir, dirent *__restrict de,
+                         dirent **__restrict ode) {
+  int result;
+  CircleDir *c_dir = FindCircleDirFromDIR(dir);
+
+  if (c_dir == nullptr) {
+    *ode = nullptr;
+    result = EBADF;
+  } else {
+    *ode = do_readdir(c_dir, de);
+    result = 0;
+  }
+
+  return result;
+}
+
+extern "C" void rewinddir(DIR *dir) { f_rewinddir(dir); }
+
+extern "C" int closedir(DIR *dir) {
+  CircleDir *c_dir = FindCircleDirFromDIR(dir);
+  if (c_dir == nullptr) {
+    errno = EBADF;
+    return -1;
+  }
+
+  c_dir->in_use = 0;
+
+  if (f_closedir(dir) != FR_OK) {
+    errno = EIO;
+    return -1;
+  }
+
+  return 0;
+}
+
+extern "C" int _stat(const char *file, struct stat *st) {
+  CirclePath circlePath(file);
+  memset(st, 0, sizeof(struct stat));
+
+  // Fastfail or fastsucceed
+  for (int i=0;i<g_bootStatNum;i++) {
+     if (g_bootStatWhat[i] == BOOTSTAT_WHAT_STAT) {
+        if (strend(circlePath.path, g_bootStatFile[i])) {
+          st->st_mode = S_IFREG | S_IREAD | S_IWRITE;
+          st->st_size = g_bootStatSize[i];
+          return 0;
         }
-    }
-    else if (static_cast<FSIZE_t> (length) > current_size)
-    {
-        // Extend: seek to current end, zero-fill to new length
-        if (f_lseek (&file, current_size) != FR_OK)
-        {
-            errno = EIO;
-            result = -1;
+     }
+     else if (g_bootStatWhat[i] == BOOTSTAT_WHAT_FAIL) {
+        if (strend(circlePath.path, g_bootStatFile[i])) {
+          errno = EBADF;
+          return -1;
         }
-        else
-        {
-            char const zero_buf[512] = {};
-            FSIZE_t remaining = static_cast<FSIZE_t> (length) - current_size;
+     }
+  }
 
-            while (remaining > 0 && result == 0)
-            {
-                UINT const chunk = static_cast<UINT> (
-                    remaining < sizeof (zero_buf) ? remaining : sizeof (zero_buf));
-                UINT bytes_written = 0;
-                FRESULT const wresult = f_write (&file, zero_buf, chunk, &bytes_written);
-                if (wresult != FR_OK || bytes_written != chunk)
-                {
-                    errno = EIO;
-                    result = -1;
-                }
-                else
-                {
-                    remaining -= bytes_written;
-                }
-            }
+  FILINFO fno;
+  if (f_stat(circlePath.path, &fno) == FR_OK) {
+    if (fno.fattrib & AM_DIR) {
+      st->st_mode |= S_IFDIR;
+    } else {
+      st->st_mode |= S_IFREG;
+    }
+    if (fno.fattrib & AM_RDO) {
+      st->st_mode |= S_IREAD;
+    } else {
+      st->st_mode |= S_IREAD | S_IWRITE;
+    }
+
+    st->st_size = fno.fsize;
+    return 0;
+  }
+
+  errno = EBADF;
+  return -1;
+}
+
+extern "C" int _fstat(int fildes, struct stat *st) {
+
+  CircleFile &file = fileTab[fildes];
+  if (!file.in_use) {
+    errno = EBADF;
+    return -1;
+  }
+
+  return _stat(file.fname, st);
+}
+
+extern "C" int _lseek(int fildes,int ptr, int dir) {
+
+  if (fildes < 0 || static_cast<unsigned int>(fildes) >= MAX_OPEN_FILES) {
+    errno = EBADF;
+    return -1;
+  }
+
+  CircleFile &file = fileTab[fildes];
+  if (!file.in_use) {
+    errno = EBADF;
+    return -1;
+  }
+
+
+  // Ensure slurped if possible
+  if (file.slurpable && file.mode == O_RDONLY) {
+    // Assert FIL has been opened
+    if (slurp_file(file)) {
+       errno = EACCES;
+       return -1;
+    }
+  }
+
+  if (file.contents) {
+#ifdef DBG
+     printk("Seeking a slurped file\n");
+#endif
+     // If we've slurped, we can seek anywhere
+     if (dir == SEEK_SET) {
+#ifdef DBG
+       printk("SEEK SET %d\n",ptr);
+#endif
+       file.position = ptr;
+     } else if (dir == SEEK_CUR) {
+#ifdef DBG
+       printk("SEEK CUR %d\n",ptr);
+#endif
+       file.position += ptr;
+     } else if (dir == SEEK_END) {
+#ifdef DBG
+       printk("SEEK END %d\n",ptr);
+#endif
+       file.position = file.size + ptr;
+     } else {
+       errno = EINVAL;
+       return -1;
+     }
+#ifdef DBG
+     printk("POS NOW %d\n",file.position);
+#endif
+     assert(file.position >= 0 && file.position <= file.size);
+  } else {
+     // If not...
+#ifdef DBG
+     printk("Seeking a fatfs file\n");
+#endif
+     if (dir == SEEK_SET) {
+#ifdef DBG
+       printk("SEEK SET %d\n",ptr);
+#endif
+       file.position = ptr;
+     } else if (dir == SEEK_CUR) {
+#ifdef DBG
+       printk("SEEK CUR %d\n",ptr);
+#endif
+       file.position += ptr;
+     } else if (dir == SEEK_END) {
+#ifdef DBG
+       printk("SEEK END %d\n",ptr);
+#endif
+       if (file.need_size_for_seek) {
+#ifdef DBG
+          printk("Need file size\n");
+#endif
+          struct stat st;
+          if(_fstat(fildes, &st) < 0) {
+             errno = EBADF;
+             return -1;
+          }
+#ifdef DBG
+          printk("Got file size %d\n", st.st_size);
+#endif
+          file.size = st.st_size;
+          file.need_size_for_seek = 0;
+       }
+       file.position = file.size + ptr;
+#ifdef DBG
+       printk("POS NOW %d\n",file.position);
+#endif
+     } else {
+       errno = EINVAL;
+       return -1;
+     }
+
+     // Now use ff seek
+     if (f_lseek(&file.file, file.position) != FR_OK) {
+       errno = EACCES;
+       return -1;
+     }
+
+     if (file.position >= file.size) {
+         file.size = file.position;
+     }
+  }
+
+  return file.position;
+}
+
+extern "C" int chdir(const char *path) {
+  int i;
+
+  if (path == nullptr) {
+     errno = EIO;
+     return -1;
+  }
+
+  int len = strlen(path);
+  if (len == 0) {
+     return 0;
+  }
+
+  if (len == 1 && path[0] == '.') {
+     return 0;
+  }
+
+  // Up to parent
+  if (len == 2 && path[0] == '.' && path[1] == '.') {
+     if (strlen(currentDir) == 0) {
+        return 0;
+     }
+     if (strlen(currentDir) == 1 && currentDir[0] == '/') {
+        return 0;
+     }
+     for (i=strlen(currentDir)-1; i >= 0; i--) {
+        if (currentDir[i] == '/') {
+           currentDir[i] = '\0';
+           return 0;
         }
-    }
-    // else length == current_size: nothing to do
+     }
+     return 0;
+  }
 
-    f_close (&file);
-    return result;
+  CirclePath circlePath(path);
+  if (path[0] == '/') {
+     // Absolute
+     strcpy(currentDir, circlePath.path);
+  } else {
+     // Ensure trailing slash is present before appending
+     if (strlen(currentDir) == 0 || currentDir[strlen(currentDir)-1] != '/') {
+        strcat(currentDir, "/");
+     }
+     strcat(currentDir, circlePath.path);
+  }
+
+  return 0;
 }
 
-template<int (_CircleStdlib::CGlueIO::*func) (void)>
-int call_glueio_func_void_arg_valid_fildes(int fildes)
-{
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    return (file->GetGlueIO()->*func) ();
+extern "C" char *getwd(char *buf) {
+   if (buf) {
+      strcpy(buf, currentDir);
+      if (strlen(buf) > 1 && buf[strlen(buf)-1] == '/') {
+         buf[strlen(buf)-1] = '\0';
+      }
+   }
+   return buf;
 }
 
-template<int (_CircleStdlib::CGlueIO::*func) (void)>
-int call_glueio_func_void_arg(int fildes)
+extern "C" int _link(char *existing, char *newname)
 {
-    _CircleStdlib::CircleFile * const file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!file)
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    return call_glueio_func_void_arg_valid_fildes<func> (fildes);
+  int result = f_rename(existing, newname);
+  if (result != FR_OK) {
+     if (result == FR_EXIST) errno = EEXIST;
+     else errno = EBADF;
+     return -1;
+  }
+  return 0;
 }
 
-extern "C" int
-fsync (int fildes)
+extern "C" int _unlink(char *name)
 {
-    return call_glueio_func_void_arg<&_CircleStdlib::CGlueIO::FSync> (fildes);
+  f_unlink(name);
+  return 0;
 }
 
-extern "C" int
-_isatty (int fildes)
+extern "C" int access(const char *fn, int flags)
 {
-    return call_glueio_func_void_arg<&_CircleStdlib::CGlueIO::IsATty> (fildes);
-}
-
-extern "C" DIR *
-opendir (const char *name)
-{
-    _CircleStdlib::FileTable::DirTableLock dirTableLock;
-
-    _CIRCLE_DIR *circleDir;
-    int const slotNum = _CircleStdlib::FileTable::FindFreeDirSlot (circleDir);
-    if (slotNum == -1)
-    {
-        errno = ENFILE;
-        return nullptr;
-    }
-
-    assert(circleDir);
-
-    FRESULT const fresult = f_opendir (&circleDir->mCurrentEntry, name);
-
-    /*
-     * Best-effort mapping of FatFs error codes to errno values.
-     */
-    DIR *result = nullptr;
-    switch (fresult)
-    {
-        case FR_OK:
-            circleDir->mOpen = 1;
-            circleDir->mFirstRead = 1;
-            result = circleDir;
-            break;
-
-        case FR_DISK_ERR:
-        case FR_INT_ERR:
-        case FR_NOT_READY:
-        case FR_INVALID_OBJECT:
-            errno = EACCES;
-            break;
-
-        case FR_NO_PATH:
-        case FR_INVALID_NAME:
-        case FR_INVALID_DRIVE:
-        case FR_NOT_ENABLED:
-        case FR_NO_FILESYSTEM:
-        case FR_TIMEOUT:
-            errno = ENOENT;
-            break;
-
-        case FR_NOT_ENOUGH_CORE:
-        case FR_TOO_MANY_OPEN_FILES:
-            errno = ENFILE;
-            break;
-        
-        default:
-            // Should never happen, the default: avoids a warning with LLVM
-            errno = EIO;
-            break;
-    }
-
-    return result;
-}
-
-static bool
-read_next_entry (FATFS_DIR *currentEntry, FILINFO *filinfo)
-{
-    bool result;
-
-    if (f_readdir (currentEntry, filinfo) == FR_OK)
-    {
-        result = filinfo->fname[0] != 0;
-    }
-    else
-    {
-        errno = EBADF;
-        result = false;
-    }
-
-    return result;
-}
-
-static struct dirent*
-do_readdir (DIR *dir, struct dirent *de)
-{
-    FILINFO filinfo;
-    bool haveEntry;
-
-    if (dir->mFirstRead)
-    {
-        if (f_readdir (&dir->mCurrentEntry, nullptr) == FR_OK)
-        {
-            haveEntry = read_next_entry (&dir->mCurrentEntry, &filinfo);
-        }
-        else
-        {
-            errno = EBADF;
-            haveEntry = false;
-        }
-        dir->mFirstRead = 0;
-    }
-    else
-    {
-        haveEntry = read_next_entry (&dir->mCurrentEntry, &filinfo);
-    }
-
-    struct dirent *result;
-    if (haveEntry)
-    {
-        memcpy (de->d_name, filinfo.fname, sizeof(de->d_name));
-        de->d_ino = 0; // inode number does not exist in fatfs
-        result = de;
-    }
-    else
-    {
-        // end of directory does not change errno
-        result = nullptr;
-    }
-
-    return result;
-}
-
-extern "C" struct dirent*
-readdir (DIR *dir)
-{
-    struct dirent *result;
-
-    if (dir->mOpen)
-    {
-        result = do_readdir (dir, &dir->mEntry);
-    }
-    else
-    {
-        errno = EBADF;
-        result = nullptr;
-    }
-
-    return result;
-}
-
-extern "C" int
-readdir_r (DIR *__restrict dir, dirent *__restrict de, dirent **__restrict ode)
-{
-    int result;
-
-    if (dir->mOpen)
-    {
-        *ode = do_readdir (dir, de);
-        result = 0;
-    }
-    else
-    {
-        *ode = nullptr;
-        result = EBADF;
-    }
-
-    return result;
-}
-
-extern "C" void
-rewinddir (DIR *dir)
-{
-    dir->mFirstRead = 1;
-}
-
-extern "C" int
-closedir (DIR *dir)
-{
-    _CircleStdlib::FileTable::DirTableLock dirTableLock;
-
-    int result;
-
-    if (dir->mOpen)
-    {
-        dir->mOpen = 0;
-
-        if (f_closedir (&dir->mCurrentEntry) == FR_OK)
-        {
-            result = 0;
-        }
-        else
-        {
-            errno = EBADF;
-            result = -1;
-        }
-    }
-    else
-    {
-        errno = EBADF;
-        result = -1;
-    }
-
-    return result;
-}
-
-extern "C" int
-_fcntl (int fildes, int cmd, ...)
-{
-    _CircleStdlib::FileTable::FileTableLock fileTabLock;
-
-    _CircleStdlib::CircleFile * const original_file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!original_file || !original_file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    va_list args;
-    va_start(args, cmd);
-    int const arg = va_arg(args, int);
-    va_end(args);
-
-    if (cmd == F_DUPFD)
-    {
-        return _CircleStdlib::FileTable::DupFd (*original_file, arg);
-    }
-    else
-    {
-        return original_file->GetGlueIO()->Fcntl (cmd, arg);
-    }
-}
-
-extern "C" int
-dup(int fildes)
-{
-    return fcntl (fildes, F_DUPFD, 0);
-}
-
-extern "C" int
-dup2 (int fildes, int fildes2)
-{
-    // From the OpenGroup specification:
-    // "If fildes2 is less than 0 or greater than or equal to {OPEN_MAX},
-    // dup2() shall return -1 with errno set to [EBADF]."
-    if (fildes2 < 0 || static_cast<unsigned int> (fildes2) >= _CircleStdlib::FileTable::MAX_OPEN_FILES)
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    _CircleStdlib::FileTable::FileTableLock fileTabLock;
-
-    _CircleStdlib::CircleFile * const original_file = _CircleStdlib::FileTable::GetFile(fildes);
-
-    if (!original_file || !original_file->IsOpen())
-    {
-        errno = EBADF;
-        return -1;
-    }
-
-    // From the OpenGroup specification:
-    // "If fildes is a valid file descriptor and is equal to fildes2,
-    // dup2() shall return fildes2 without closing it."
-    if (fildes == fildes2)
-    {
-        return fildes2;
-    }
-
-    _close (fildes2);
-    int const result = _CircleStdlib::FileTable::DupFd  (*original_file, fildes2);
-
-    assert (result == -1 || result == fildes2);
-
-    return result;
+  struct stat s;
+  if (stat(fn, &s))
+    return -1;
+  if (s.st_mode & S_IFDIR)
+    return 0;
+  if (flags & W_OK)
+  {
+    if (s.st_mode & S_IWRITE)
+      return 0;
+    return -1;
+  }
+  return 0;
 }

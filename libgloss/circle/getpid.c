@@ -11,8 +11,8 @@
 int
 _getpid(void)
 {
-  errno = ENOSYS;
-  return -1;
+  // For BMC64 : Any number will do here.
+  return 100;
 }
 
 // stub_warning(_getpid)
